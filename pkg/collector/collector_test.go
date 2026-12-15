@@ -139,6 +139,11 @@ func TestCollect_ProbeFailures(t *testing.T) {
 			if got := gaugeValue(t, families, "probe_http_status_code"); got != float64(test.status) {
 				t.Errorf("Expected probe_http_status_code to be %d, got %v", test.status, got)
 			}
+			for name := range families {
+				if strings.HasPrefix(name, "jsonmetric_") {
+					t.Errorf("Expected no JSON metrics, got %s", name)
+				}
+			}
 		})
 	}
 }
@@ -469,4 +474,16 @@ func TestCollect_ObjectWithoutStatusStaysMetrics(t *testing.T) {
 	if got := gaugeValue(t, families, "jsonmetric_checks_pool_size"); got != 5 {
 		t.Errorf("Expected jsonmetric_checks_pool_size to be 5, got %v", got)
 	}
+}
+
+func TestCollect_Non200WithJSONBody(t *testing.T) {
+	families := scrape(t, http.StatusServiceUnavailable, `{"checks":{"db":"down"}}`)
+
+	if got := gaugeValue(t, families, "probe_success"); got != 0 {
+		t.Errorf("Expected probe_success to be 0, got %v", got)
+	}
+	if got := gaugeValue(t, families, "probe_http_status_code"); got != 503 {
+		t.Errorf("Expected probe_http_status_code to be 503, got %v", got)
+	}
+	expectChecks(t, families, map[string]float64{"checks/db": 0}, map[string]string{"db": "down"})
 }

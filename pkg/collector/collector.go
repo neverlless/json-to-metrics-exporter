@@ -109,6 +109,10 @@ func (jc *JsonCollector) Collect(ch chan<- prometheus.Metric) {
 	jc.emit(ch, "probe_http_status_code", "HTTP status code returned by the target", urlLabel, float64(response.StatusCode))
 	if response.StatusCode != http.StatusOK {
 		jc.fail(ch, fmt.Errorf("unexpected status code %d", response.StatusCode))
+		// Health endpoints often answer 503 with the failed checks in the body.
+		if jsonData, err := readJSON(response.Body); err == nil {
+			jc.parse(jsonData, ch, "")
+		}
 		return
 	}
 
