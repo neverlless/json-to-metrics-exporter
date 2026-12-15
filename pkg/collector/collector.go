@@ -158,18 +158,19 @@ func (jc *JsonCollector) fail(ch chan<- prometheus.Metric, err error) {
 // emit sends one gauge. JSON keys are not trusted: a metric that is invalid or
 // that repeats an earlier one after name cleanup is skipped, because the
 // registry would otherwise fail the whole scrape.
-func (jc *JsonCollector) emit(ch chan<- prometheus.Metric, name, help string, labels prometheus.Labels, val float64) {
+func (jc *JsonCollector) emit(ch chan<- prometheus.Metric, name, help string, labels prometheus.Labels, val float64) bool {
 	desc := prometheus.NewDesc(name, help, nil, labels)
 	if _, duplicate := jc.seen[desc.String()]; duplicate {
-		return
+		return false
 	}
 	metric, err := prometheus.NewConstMetric(desc, prometheus.GaugeValue, val)
 	if err != nil {
 		slog.Warn("Skipping invalid metric", "target", jc.endpoint, "metric", name, "error", err)
-		return
+		return false
 	}
 	jc.seen[desc.String()] = struct{}{}
 	ch <- metric
+	return true
 }
 
 func (jc *JsonCollector) parse(data any, ch chan<- prometheus.Metric, prefix string) {
@@ -252,9 +253,28 @@ func (jc *JsonCollector) parseCheckObject(prefix, service string, obj map[string
 			}
 		}
 		jc.parseServiceMetric(prefix, service, obj[key], text, ch)
+		jc.parseNumbers(joinName(prefix, service), obj, ch)
 		return true
 	}
 	return false
+}
+
+// parseNumbers reports the numbers inside a check object as ordinary gauges.
+// Strings and booleans are skipped, so a message field does not become a
+// second check.
+func (jc *JsonCollector) parseNumbers(prefix string, data any, ch chan<- prometheus.Metric) {
+	switch v := data.(type) {
+	case map[string]any:
+		for key, val := range v {
+			jc.parseNumbers(joinName(prefix, key), val, ch)
+		}
+	case []any:
+		for i, item := range v {
+			jc.parseNumbers(joinName(prefix, strconv.Itoa(i)), item, ch)
+		}
+	case float64:
+		jc.parseEntry(prefix, v, ch)
+	}
 }
 
 // lookupString follows a dotted path such as details.error and returns the
@@ -282,8 +302,10 @@ func (jc *JsonCollector) parseServiceMetric(prefix, service string, status any, 
 	}
 
 	labels := prometheus.Labels{"service": service, "category": prefix, "url": jc.endpoint}
-	jc.emit(ch, metricPrefix+"services", "Service health status", labels, val)
-
+	// A check skipped as a duplicate must not lend its error to the one kept.
+	if !jc.emit(ch, metricPrefix+"services", "Service health status", labels, val) {
+		return
+	}
 	if val != 0 || !jc.opts.ErrorText {
 		return
 	}

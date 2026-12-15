@@ -134,7 +134,7 @@ jsonmetric_nodes_0_load{url="..."} 0.5
 
 ### Health-check formats
 
-Besides plain `"name": "OK"` pairs, objects with a status field (`STATUS_KEYS`) are checks, and so are arrays of them. The check takes its name from its key; in an array of several, from `key[i]`. The exporter does not look inside a check object for further metrics.
+Besides plain `"name": "OK"` pairs, objects with a status field (`STATUS_KEYS`) are checks, and so are arrays of them. The check takes its name from its key; in an array of several, from `key[i]`. Numbers inside a check object are still reported as ordinary gauges, such as `jsonmetric_components_diskSpace_details_free`; its strings and booleans are not, so a message field does not become a second check.
 
 Spring Boot Actuator:
 
@@ -175,7 +175,8 @@ Use `{{ $labels.text }}` in the alert message.
 
 - `HEALTHY_REGEX` now matches whole values, ignoring case. Values such as `OK, 5ms` are unhealthy unless you set your own regex.
 - Unhealthy checks get a new `jsonmetric_services_error` series with the error text. Set `ERROR_TEXT=false` to turn it off.
-- Objects with a status field, and arrays of them, are now health checks. Gauges that were made from inside such objects, such as `jsonmetric_components_diskSpace_details_free` from Spring, are no longer reported.
+- Objects with a status field, and arrays of them, are now health checks. An object such as `"db": {"status": "OK"}` used to give `jsonmetric_services{category="checks_db",service="status"}` and now gives `jsonmetric_services{category="checks",service="db"}`. Set `STATUS_KEYS=` (empty) to keep the old labels.
+- Every string inside an object that does not match `HEALTHY_REGEX` counts as a failed check, as before, and now also gets an error series. If such a string changes over time, for example an uptime or a timestamp, each new value is a new series. Drop it with `metric_relabel_configs`, or set `ERROR_TEXT=false`.
 - Checks in a JSON body of a non-200 answer are reported; `probe_success` stays `0`.
 
 ## Upgrading from earlier versions

@@ -128,3 +128,14 @@ func TestScrapeTimeout(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadOptionsEmptyStatusKeys(t *testing.T) {
+	t.Setenv("STATUS_KEYS", "")
+	opts, err := loadOptions()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(opts.StatusKeys) != 0 {
+		t.Errorf("Expected no status keys, got %v", opts.StatusKeys)
+	}
+}

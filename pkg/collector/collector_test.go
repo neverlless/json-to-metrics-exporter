@@ -487,3 +487,29 @@ func TestCollect_Non200WithJSONBody(t *testing.T) {
 	}
 	expectChecks(t, families, map[string]float64{"checks/db": 0}, map[string]string{"db": "down"})
 }
+
+func TestCollect_CheckObjectKeepsNumbers(t *testing.T) {
+	families := scrape(t, http.StatusOK, `{"checks":{"db":{"status":"OK","latency_ms":3,"details":{"free":7,"error":"x"}}}}`)
+
+	if got := gaugeValue(t, families, "jsonmetric_checks_db_latency_ms"); got != 3 {
+		t.Errorf("Expected jsonmetric_checks_db_latency_ms to be 3, got %v", got)
+	}
+	if got := gaugeValue(t, families, "jsonmetric_checks_db_details_free"); got != 7 {
+		t.Errorf("Expected jsonmetric_checks_db_details_free to be 7, got %v", got)
+	}
+	if values := checkValues(families); len(values) != 1 || values["checks/db"] != 1 {
+		t.Errorf("Expected only the db check, got %v", values)
+	}
+}
+
+func TestCollect_ErrorFollowsOnlyEmittedCheck(t *testing.T) {
+	for i := 0; i < 20; i++ {
+		families := scrape(t, http.StatusOK, `{"checks":{"db[0]":"OK","db":[{"status":"fail","output":"slow"},{"status":"pass"}]}}`)
+
+		healthy := checkValues(families)["checks/db[0]"] == 1
+		_, hasError := errorTexts(t, families)["db[0]"]
+		if healthy && hasError {
+			t.Fatalf("db[0] is healthy but has an error series")
+		}
+	}
+}
