@@ -386,3 +386,87 @@ func TestDefaultHealthyRegex(t *testing.T) {
 		}
 	}
 }
+
+// checkValues maps "category/service" to the value of jsonmetric_services.
+func checkValues(families map[string]*dto.MetricFamily) map[string]float64 {
+	values := make(map[string]float64)
+	for _, metric := range families["jsonmetric_services"].GetMetric() {
+		category, _ := labelValue(metric, "category")
+		service, _ := labelValue(metric, "service")
+		values[category+"/"+service] = metric.GetGauge().GetValue()
+	}
+	return values
+}
+
+func expectChecks(t *testing.T, families map[string]*dto.MetricFamily, values map[string]float64, texts map[string]string) {
+	t.Helper()
+	got := checkValues(families)
+	for check, value := range values {
+		if v, found := got[check]; !found || v != value {
+			t.Errorf("Expected %s to be %v, got %v (found=%v); all: %v", check, value, v, found, got)
+		}
+	}
+	gotTexts := errorTexts(t, families)
+	if len(gotTexts) != len(texts) {
+		t.Errorf("Expected error texts %v, got %v", texts, gotTexts)
+	}
+	for service, text := range texts {
+		if gotTexts[service] != text {
+			t.Errorf("Expected error text %q for %s, got %q", text, service, gotTexts[service])
+		}
+	}
+}
+
+func TestCollect_SpringActuator(t *testing.T) {
+	families := scrape(t, http.StatusOK, `{"status":"DOWN","components":{
+		"db":{"status":"DOWN","details":{"error":"Connection refused"}},
+		"diskSpace":{"status":"UP","details":{"free":1}}}}`)
+
+	expectChecks(t, families,
+		map[string]float64{"components/db": 0, "components/diskSpace": 1},
+		map[string]string{"db": "Connection refused"})
+}
+
+func TestCollect_DotNetHealthChecks(t *testing.T) {
+	families := scrape(t, http.StatusOK, `{"status":"Unhealthy","entries":{
+		"redis":{"status":"Unhealthy","description":"Timeout"},
+		"sql":{"status":"Healthy"}}}`)
+
+	expectChecks(t, families,
+		map[string]float64{"entries/redis": 0, "entries/sql": 1},
+		map[string]string{"redis": "Timeout"})
+}
+
+func TestCollect_IETFHealth(t *testing.T) {
+	families := scrape(t, http.StatusOK, `{"status":"fail","checks":{
+		"db:responseTime":[{"status":"fail","output":"slow"}],
+		"cpu:utilization":[{"status":"pass"},{"status":"warn","output":"85%"}]}}`)
+
+	expectChecks(t, families,
+		map[string]float64{"checks/db:responseTime": 0, "checks/cpu:utilization[0]": 1, "checks/cpu:utilization[1]": 0},
+		map[string]string{"db:responseTime": "slow", "cpu:utilization[1]": "85%"})
+}
+
+func TestCollect_ObjectCheckStatusFallback(t *testing.T) {
+	families := scrape(t, http.StatusOK, `{"checks":{"a":{"state":"broken"},"b":{"status":false}}}`)
+
+	expectChecks(t, families,
+		map[string]float64{"checks/a": 0, "checks/b": 0},
+		map[string]string{"a": "broken"})
+}
+
+func TestCollect_DuplicateCheckLabelsDoNotFailScrape(t *testing.T) {
+	families := scrape(t, http.StatusOK, `{"checks":{"x":[{"status":"OK"},{"status":"OK"}],"x[0]":"OK"}}`)
+
+	if got := checkValues(families)["checks/x[0]"]; got != 1 {
+		t.Errorf("Expected x[0] to be 1, got %v", got)
+	}
+}
+
+func TestCollect_ObjectWithoutStatusStaysMetrics(t *testing.T) {
+	families := scrape(t, http.StatusOK, `{"checks":{"pool":{"size":5}}}`)
+
+	if got := gaugeValue(t, families, "jsonmetric_checks_pool_size"); got != 5 {
+		t.Errorf("Expected jsonmetric_checks_pool_size to be 5, got %v", got)
+	}
+}

@@ -193,25 +193,86 @@ func (jc *JsonCollector) parse(data any, ch chan<- prometheus.Metric, prefix str
 }
 
 // extractServiceMetrics treats strings and booleans in serviceData as service
-// health. Numbers and nested values are ordinary metrics, not health.
+// health, as well as objects that carry a status field (Spring, .NET) and
+// arrays of them (IETF health+json). Everything else is an ordinary metric.
 func (jc *JsonCollector) extractServiceMetrics(prefix string, serviceData map[string]any, ch chan<- prometheus.Metric) {
-	for service, status := range serviceData {
-		switch status.(type) {
-		case string, bool:
-			jc.parseServiceMetric(prefix, service, status, ch)
+	for service, value := range serviceData {
+		switch v := value.(type) {
+		case string:
+			jc.parseServiceMetric(prefix, service, v, v, ch)
+		case bool:
+			jc.parseServiceMetric(prefix, service, v, "", ch)
+		case map[string]any:
+			if !jc.parseCheckObject(prefix, service, v, ch) {
+				jc.parse(map[string]any{service: v}, ch, prefix)
+			}
+		case []any:
+			jc.parseCheckArray(prefix, service, v, ch)
 		default:
-			jc.parse(map[string]any{service: status}, ch, prefix)
+			jc.parse(map[string]any{service: value}, ch, prefix)
 		}
 	}
 }
 
-func (jc *JsonCollector) parseServiceMetric(prefix, service string, status any, ch chan<- prometheus.Metric) {
+// parseCheckArray treats each object with a status field as a check, named
+// after key, or key[i] when the array holds more than one element.
+func (jc *JsonCollector) parseCheckArray(prefix, key string, items []any, ch chan<- prometheus.Metric) {
+	for i, item := range items {
+		name := key
+		if len(items) > 1 {
+			name = fmt.Sprintf("%s[%d]", key, i)
+		}
+		if obj, isMap := item.(map[string]any); isMap && jc.parseCheckObject(prefix, name, obj, ch) {
+			continue
+		}
+		jc.parse(item, ch, joinName(joinName(prefix, key), strconv.Itoa(i)))
+	}
+}
+
+// parseCheckObject reports obj as a check when it has a status field, and
+// returns false otherwise.
+func (jc *JsonCollector) parseCheckObject(prefix, service string, obj map[string]any, ch chan<- prometheus.Metric) bool {
+	for _, key := range jc.opts.StatusKeys {
+		var text string
+		switch status := obj[key].(type) {
+		case string:
+			text = status
+		case bool:
+		default:
+			continue
+		}
+		for _, path := range jc.opts.MessageKeys {
+			if message, found := lookupString(obj, path); found && message != "" {
+				text = message
+				break
+			}
+		}
+		jc.parseServiceMetric(prefix, service, obj[key], text, ch)
+		return true
+	}
+	return false
+}
+
+// lookupString follows a dotted path such as details.error and returns the
+// value only if it is a string.
+func lookupString(obj map[string]any, path string) (string, bool) {
+	var current any = obj
+	for _, part := range strings.Split(path, ".") {
+		m, isMap := current.(map[string]any)
+		if !isMap {
+			return "", false
+		}
+		current = m[part]
+	}
+	value, isString := current.(string)
+	return value, isString
+}
+
+func (jc *JsonCollector) parseServiceMetric(prefix, service string, status any, text string, ch chan<- prometheus.Metric) {
 	var val float64
-	var text string
 	switch s := status.(type) {
 	case string:
 		val = boolToFloat(jc.opts.Healthy.MatchString(s))
-		text = s
 	case bool:
 		val = boolToFloat(s)
 	}
