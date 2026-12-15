@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/neverlless/json-to-metrics-exporter/pkg/collector"
 )
@@ -106,5 +107,24 @@ func TestLoadOptionsDefaults(t *testing.T) {
 	}
 	if opts.Healthy.String() != collector.DefaultHealthyRegex {
 		t.Errorf("Expected default healthy regex, got %q", opts.Healthy)
+	}
+}
+
+func TestScrapeTimeout(t *testing.T) {
+	tests := map[string]time.Duration{
+		"":     10 * time.Second,
+		"abc":  10 * time.Second,
+		"-1":   10 * time.Second,
+		"5":    4500 * time.Millisecond,
+		"0.3":  300 * time.Millisecond,
+		"30":   10 * time.Second,
+		"NaN":  10 * time.Second,
+		"10.2": 9700 * time.Millisecond,
+		"Inf":  10 * time.Second,
+	}
+	for header, expected := range tests {
+		if got := scrapeTimeout(header); got != expected {
+			t.Errorf("scrapeTimeout(%q) = %v, expected %v", header, got, expected)
+		}
 	}
 }

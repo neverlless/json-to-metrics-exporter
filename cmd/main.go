@@ -101,14 +101,34 @@ func newHandler(opts collector.Options, allowed *regexp.Regexp, client *http.Cli
 			return
 		}
 
+		ctx, cancel := context.WithTimeout(r.Context(), scrapeTimeout(r.Header.Get("X-Prometheus-Scrape-Timeout-Seconds")))
+		defer cancel()
+
 		registry := prometheus.NewRegistry()
-		registry.MustRegister(collector.NewJsonCollector(r.Context(), target, opts, client))
+		registry.MustRegister(collector.NewJsonCollector(ctx, target, opts, client))
 
 		slog.Info("Serving metrics", "target", target)
 		promhttp.HandlerFor(registry, promhttp.HandlerOpts{}).ServeHTTP(w, r)
 	})
 
 	return mux
+}
+
+// maxScrapeTimeout is also the HTTP client's own timeout.
+const maxScrapeTimeout = 10 * time.Second
+
+// scrapeTimeout leaves half a second of the Prometheus scrape timeout for
+// sending the metrics back, and caps the request at maxScrapeTimeout.
+func scrapeTimeout(header string) time.Duration {
+	seconds, err := strconv.ParseFloat(header, 64)
+	if err != nil || !(seconds > 0) || seconds > maxScrapeTimeout.Seconds()+0.5 {
+		return maxScrapeTimeout
+	}
+	timeout := time.Duration((seconds - 0.5) * float64(time.Second))
+	if timeout <= 0 {
+		timeout = time.Duration(seconds * float64(time.Second))
+	}
+	return min(timeout, maxScrapeTimeout)
 }
 
 // loadOptions reads the collector settings from the environment.
