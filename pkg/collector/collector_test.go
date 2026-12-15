@@ -9,20 +9,34 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 )
 
-var healthyRegex = regexp.MustCompile("OK|success")
+func testOptions() Options {
+	return Options{
+		Healthy:         regexp.MustCompile(DefaultHealthyRegex),
+		StatusKeys:      []string{"status", "state"},
+		MessageKeys:     []string{"error", "output", "message", "description", "details.error"},
+		ErrorText:       true,
+		ErrorTextMaxLen: 200,
+	}
+}
 
 func newTestCollector(endpoint string, client *http.Client) *JsonCollector {
-	return NewJsonCollector(context.Background(), endpoint, healthyRegex, client)
+	return NewJsonCollector(context.Background(), endpoint, testOptions(), client)
 }
 
 // scrape serves body with status from a test target and gathers through a real
 // registry, because the registry is what rejects duplicate and invalid metrics.
 func scrape(t *testing.T, status int, body string) map[string]*dto.MetricFamily {
+	t.Helper()
+	return scrapeWith(t, testOptions(), status, body)
+}
+
+func scrapeWith(t *testing.T, opts Options, status int, body string) map[string]*dto.MetricFamily {
 	t.Helper()
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -32,7 +46,7 @@ func scrape(t *testing.T, status int, body string) map[string]*dto.MetricFamily 
 	defer server.Close()
 
 	registry := prometheus.NewRegistry()
-	registry.MustRegister(newTestCollector(server.URL, NewClient(false, nil)))
+	registry.MustRegister(NewJsonCollector(context.Background(), server.URL, opts, NewClient(false, nil)))
 
 	metricFamilies, err := registry.Gather()
 	if err != nil {
@@ -255,7 +269,7 @@ func TestCollect_RespectsContext(t *testing.T) {
 	cancel()
 
 	registry := prometheus.NewRegistry()
-	registry.MustRegister(NewJsonCollector(ctx, server.URL, healthyRegex, NewClient(false, nil)))
+	registry.MustRegister(NewJsonCollector(ctx, server.URL, testOptions(), NewClient(false, nil)))
 
 	metricFamilies, err := registry.Gather()
 	if err != nil {
@@ -302,6 +316,73 @@ func TestCorrectMetricName(t *testing.T) {
 	for _, test := range tests {
 		if result := correctMetricName(test.input); result != test.expected {
 			t.Errorf("For input %s, expected %s but got %s", test.input, test.expected, result)
+		}
+	}
+}
+
+// errorTexts maps service to the text label of its jsonmetric_services_error series.
+func errorTexts(t *testing.T, families map[string]*dto.MetricFamily) map[string]string {
+	t.Helper()
+	texts := make(map[string]string)
+	for _, metric := range families["jsonmetric_services_error"].GetMetric() {
+		service, _ := labelValue(metric, "service")
+		text, _ := labelValue(metric, "text")
+		if metric.GetGauge().GetValue() != 1 {
+			t.Errorf("Expected error series for %s to be 1, got %v", service, metric.GetGauge().GetValue())
+		}
+		texts[service] = text
+	}
+	return texts
+}
+
+func TestCollect_ErrorTextForFlatChecks(t *testing.T) {
+	families := scrape(t, http.StatusOK, `{"checks":{"db":"OK","queue":"Connection error to 10.0.0.1:6432","cache":false}}`)
+
+	texts := errorTexts(t, families)
+	if len(texts) != 1 || texts["queue"] != "Connection error to 10.0.0.1:6432" {
+		t.Errorf("Expected only queue error text, got %v", texts)
+	}
+	category, _ := labelValue(families["jsonmetric_services_error"].GetMetric()[0], "category")
+	if category != "checks" {
+		t.Errorf("Expected category checks, got %q", category)
+	}
+}
+
+func TestCollect_ErrorTextDisabled(t *testing.T) {
+	opts := testOptions()
+	opts.ErrorText = false
+	families := scrapeWith(t, opts, http.StatusOK, `{"checks":{"db":"OK","queue":"Connection error to 10.0.0.1:6432","cache":false}}`)
+
+	if _, found := families["jsonmetric_services_error"]; found {
+		t.Errorf("Expected no jsonmetric_services_error when disabled")
+	}
+	if got := serviceValues(families)["queue"]; got != 0 {
+		t.Errorf("Expected queue to be 0, got %v", got)
+	}
+}
+
+func TestCleanErrorText(t *testing.T) {
+	if got := cleanErrorText("a\n\tb  c", 200); got != "a b c" {
+		t.Errorf("Expected whitespace collapsed, got %q", got)
+	}
+	if got := cleanErrorText(strings.Repeat("я", 300), 200); utf8.RuneCountInString(got) != 200 {
+		t.Errorf("Expected 200 runes, got %d", utf8.RuneCountInString(got))
+	}
+	if got := cleanErrorText("bad\xffbyte", 200); !utf8.ValidString(got) || !strings.Contains(got, "bad") {
+		t.Errorf("Expected valid UTF-8 containing bad, got %q", got)
+	}
+}
+
+func TestDefaultHealthyRegex(t *testing.T) {
+	healthy := regexp.MustCompile(DefaultHealthyRegex)
+	for _, value := range []string{"OK", "ok", "UP", "pass", "Healthy", "success", "true"} {
+		if !healthy.MatchString(value) {
+			t.Errorf("Expected %q to be healthy", value)
+		}
+	}
+	for _, value := range []string{"NOT OK", "OK, 5ms", "DOWN", "fail"} {
+		if healthy.MatchString(value) {
+			t.Errorf("Expected %q to be unhealthy", value)
 		}
 	}
 }

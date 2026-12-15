@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"os/signal"
 	"regexp"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -28,7 +30,7 @@ func main() {
 }
 
 func run() error {
-	healthy, err := regexp.Compile(getEnv("HEALTHY_REGEX", "OK|success"))
+	opts, err := loadOptions()
 	if err != nil {
 		return err
 	}
@@ -46,7 +48,7 @@ func run() error {
 
 	server := &http.Server{
 		Addr:              net.JoinHostPort(getEnv("HOST", "0.0.0.0"), getEnv("PORT", "9908")),
-		Handler:           newHandler(healthy, allowed, collector.NewClient(insecureTLS, allowed)),
+		Handler:           newHandler(opts, allowed, collector.NewClient(insecureTLS, allowed)),
 		ReadHeaderTimeout: 5 * time.Second,
 		WriteTimeout:      15 * time.Second,
 		IdleTimeout:       60 * time.Second,
@@ -78,7 +80,7 @@ func run() error {
 	return nil
 }
 
-func newHandler(healthy, allowed *regexp.Regexp, client *http.Client) http.Handler {
+func newHandler(opts collector.Options, allowed *regexp.Regexp, client *http.Client) http.Handler {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
@@ -100,13 +102,50 @@ func newHandler(healthy, allowed *regexp.Regexp, client *http.Client) http.Handl
 		}
 
 		registry := prometheus.NewRegistry()
-		registry.MustRegister(collector.NewJsonCollector(r.Context(), target, healthy, client))
+		registry.MustRegister(collector.NewJsonCollector(r.Context(), target, opts, client))
 
 		slog.Info("Serving metrics", "target", target)
 		promhttp.HandlerFor(registry, promhttp.HandlerOpts{}).ServeHTTP(w, r)
 	})
 
 	return mux
+}
+
+// loadOptions reads the collector settings from the environment.
+func loadOptions() (collector.Options, error) {
+	healthy, err := regexp.Compile(getEnv("HEALTHY_REGEX", collector.DefaultHealthyRegex))
+	if err != nil {
+		return collector.Options{}, err
+	}
+	errorText, err := strconv.ParseBool(getEnv("ERROR_TEXT", "true"))
+	if err != nil {
+		return collector.Options{}, err
+	}
+	maxLen, err := strconv.Atoi(getEnv("ERROR_TEXT_MAX_LEN", "200"))
+	if err != nil {
+		return collector.Options{}, err
+	}
+	if maxLen <= 0 {
+		return collector.Options{}, fmt.Errorf("ERROR_TEXT_MAX_LEN must be positive, got %d", maxLen)
+	}
+	return collector.Options{
+		Healthy:         healthy,
+		StatusKeys:      splitList(getEnv("STATUS_KEYS", "status,state")),
+		MessageKeys:     splitList(getEnv("MESSAGE_KEYS", "error,output,message,description,details.error")),
+		ErrorText:       errorText,
+		ErrorTextMaxLen: maxLen,
+	}, nil
+}
+
+// splitList splits a comma-separated list and drops empty items.
+func splitList(value string) []string {
+	var items []string
+	for _, item := range strings.Split(value, ",") {
+		if item = strings.TrimSpace(item); item != "" {
+			items = append(items, item)
+		}
+	}
+	return items
 }
 
 // compileAllowedTargets returns nil when pattern is empty. The pattern must

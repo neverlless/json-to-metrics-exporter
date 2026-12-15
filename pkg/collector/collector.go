@@ -20,7 +20,25 @@ import (
 const (
 	metricPrefix = "jsonmetric_"
 	maxBodyBytes = 10 << 20
+
+	// DefaultHealthyRegex matches the healthy values of common health-check
+	// formats: plain OK, Spring (UP), .NET (Healthy) and IETF (pass).
+	DefaultHealthyRegex = "^(?i:ok|up|pass|healthy|success|true)$"
 )
+
+// Options controls how a JSON response is turned into metrics.
+type Options struct {
+	// Healthy matches string values that count as healthy.
+	Healthy *regexp.Regexp
+	// StatusKeys name the field that makes an object a health check.
+	StatusKeys []string
+	// MessageKeys name the fields, as dotted paths, that hold the failure reason.
+	MessageKeys []string
+	// ErrorText enables jsonmetric_services_error.
+	ErrorText bool
+	// ErrorTextMaxLen caps the error text, in runes.
+	ErrorTextMaxLen int
+}
 
 var invalidNameChars = regexp.MustCompile(`[^a-zA-Z0-9]+`)
 
@@ -29,7 +47,7 @@ var invalidNameChars = regexp.MustCompile(`[^a-zA-Z0-9]+`)
 type JsonCollector struct {
 	ctx      context.Context
 	endpoint string
-	healthy  *regexp.Regexp
+	opts     Options
 	client   *http.Client
 	seen     map[string]struct{}
 }
@@ -58,11 +76,11 @@ func NewClient(insecureTLS bool, allowed *regexp.Regexp) *http.Client {
 
 // NewJsonCollector creates a JsonCollector for a single scrape of endpoint.
 // The request to endpoint is cancelled when ctx is done.
-func NewJsonCollector(ctx context.Context, endpoint string, healthy *regexp.Regexp, client *http.Client) *JsonCollector {
+func NewJsonCollector(ctx context.Context, endpoint string, opts Options, client *http.Client) *JsonCollector {
 	return &JsonCollector{
 		ctx:      ctx,
 		endpoint: endpoint,
-		healthy:  healthy,
+		opts:     opts,
 		client:   client,
 		seen:     make(map[string]struct{}),
 	}
@@ -189,15 +207,36 @@ func (jc *JsonCollector) extractServiceMetrics(prefix string, serviceData map[st
 
 func (jc *JsonCollector) parseServiceMetric(prefix, service string, status any, ch chan<- prometheus.Metric) {
 	var val float64
+	var text string
 	switch s := status.(type) {
 	case string:
-		val = boolToFloat(jc.healthy.MatchString(s))
+		val = boolToFloat(jc.opts.Healthy.MatchString(s))
+		text = s
 	case bool:
 		val = boolToFloat(s)
 	}
 
 	labels := prometheus.Labels{"service": service, "category": prefix, "url": jc.endpoint}
 	jc.emit(ch, metricPrefix+"services", "Service health status", labels, val)
+
+	if val != 0 || !jc.opts.ErrorText {
+		return
+	}
+	if text = cleanErrorText(text, jc.opts.ErrorTextMaxLen); text == "" {
+		return
+	}
+	labels["text"] = text
+	jc.emit(ch, metricPrefix+"services_error", "Failure reason of an unhealthy service check", labels, 1)
+}
+
+// cleanErrorText makes text safe and bounded for a label: valid UTF-8, one
+// line, at most maxLen runes.
+func cleanErrorText(text string, maxLen int) string {
+	text = strings.Join(strings.Fields(strings.ToValidUTF8(text, "\uFFFD")), " ")
+	if runes := []rune(text); len(runes) > maxLen {
+		text = string(runes[:maxLen])
+	}
+	return text
 }
 
 func (jc *JsonCollector) parseEntry(metadata string, value any, ch chan<- prometheus.Metric) {
@@ -207,7 +246,7 @@ func (jc *JsonCollector) parseEntry(metadata string, value any, ch chan<- promet
 	case string:
 		// Only healthy values become a label: free text such as a timestamp
 		// would create a new time series on every scrape.
-		if jc.healthy.MatchString(v) {
+		if jc.opts.Healthy.MatchString(v) {
 			val = 1
 			labels["text"] = v
 		}

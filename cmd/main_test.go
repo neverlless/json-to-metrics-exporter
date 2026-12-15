@@ -21,7 +21,7 @@ func TestMetricsHandlerTargetChecks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	handler := newHandler(regexp.MustCompile("OK"), allowed, collector.NewClient(false, allowed))
+	handler := newHandler(collector.Options{Healthy: regexp.MustCompile("OK")}, allowed, collector.NewClient(false, allowed))
 
 	tests := []struct {
 		name     string
@@ -61,7 +61,7 @@ func TestRedirectToForbiddenTargetIsNotFollowed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	handler := newHandler(regexp.MustCompile("OK"), allowed, collector.NewClient(false, allowed))
+	handler := newHandler(collector.Options{Healthy: regexp.MustCompile("OK")}, allowed, collector.NewClient(false, allowed))
 
 	recorder := httptest.NewRecorder()
 	handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/metrics?target="+url.QueryEscape(public.URL), nil))
@@ -75,12 +75,36 @@ func TestRedirectToForbiddenTargetIsNotFollowed(t *testing.T) {
 }
 
 func TestUnknownPathIsNotFound(t *testing.T) {
-	handler := newHandler(regexp.MustCompile("OK"), nil, http.DefaultClient)
+	handler := newHandler(collector.Options{Healthy: regexp.MustCompile("OK")}, nil, http.DefaultClient)
 
 	recorder := httptest.NewRecorder()
 	handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/nope", nil))
 
 	if recorder.Code != http.StatusNotFound {
 		t.Errorf("Expected status 404, got %d", recorder.Code)
+	}
+}
+
+func TestLoadOptionsRejectsBadMaxLen(t *testing.T) {
+	for _, value := range []string{"0", "-1", "abc"} {
+		t.Run(value, func(t *testing.T) {
+			t.Setenv("ERROR_TEXT_MAX_LEN", value)
+			if _, err := loadOptions(); err == nil {
+				t.Errorf("Expected an error for ERROR_TEXT_MAX_LEN=%q", value)
+			}
+		})
+	}
+}
+
+func TestLoadOptionsDefaults(t *testing.T) {
+	opts, err := loadOptions()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !opts.ErrorText || opts.ErrorTextMaxLen != 200 {
+		t.Errorf("Expected ErrorText true and max len 200, got %v and %d", opts.ErrorText, opts.ErrorTextMaxLen)
+	}
+	if opts.Healthy.String() != collector.DefaultHealthyRegex {
+		t.Errorf("Expected default healthy regex, got %q", opts.Healthy)
 	}
 }
