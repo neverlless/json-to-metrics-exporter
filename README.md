@@ -42,11 +42,11 @@ All settings are environment variables.
 | --- | --- | --- |
 | `HOST` | `0.0.0.0` | Address to listen on |
 | `PORT` | `9908` | Port to listen on |
-| `HEALTHY_REGEX` | `^(?i:ok\|up\|pass\|healthy\|success\|true)$` | Strings that match are healthy. Your own regex is used as written, so anchor it if you need a whole-value match |
+| `HEALTHY_REGEX` | `^(?i:ok\|up\|pass\|warn\|healthy\|degraded\|success\|true)$` | Strings that match are healthy. Your own regex is used as written, so anchor it if you need a whole-value match |
 | `ERROR_TEXT` | `true` | Export the failure reason of unhealthy checks as `jsonmetric_services_error` |
 | `ERROR_TEXT_MAX_LEN` | `200` | Maximum length of the error text, in characters. Must be positive |
 | `STATUS_KEYS` | `status,state` | Fields that make an object a health check |
-| `MESSAGE_KEYS` | `error,output,message,description,details.error` | Fields, as dotted paths, that hold the failure reason of an object check. The first non-empty one wins |
+| `MESSAGE_KEYS` | `error,output,message,description,details.error` | Fields, as dotted paths, that hold the failure reason of an object check. A number indexes an array, as in `errors.0.message`. The first non-empty one wins |
 | `ALLOWED_TARGETS` | not set | Regex that must match the whole target URL. When not set, any URL is allowed |
 | `TLS_INSECURE` | `false` | Set to `true` to skip TLS certificate checks |
 
@@ -89,7 +89,7 @@ scrape_configs:
 
 | Metric | Description |
 | --- | --- |
-| `probe_success` | `1` if the target returned HTTP 200 and valid JSON, otherwise `0`. Checks in a JSON body of a non-200 answer are still reported |
+| `probe_success` | `1` if the target returned HTTP 200 and valid JSON, otherwise `0`. Checks in the JSON body of a 503 answer are still reported |
 | `probe_http_duration_seconds` | Duration of the HTTP request |
 | `probe_http_status_code` | HTTP status code returned by the target. Absent if no response was received |
 
@@ -128,13 +128,13 @@ jsonmetric_nodes_0_load{url="..."} 0.5
 - Numbers keep their value, and booleans become `1` or `0`.
 - Strings become `1` if they match `HEALTHY_REGEX`, otherwise `0`.
 - Strings and booleans inside an object become `jsonmetric_services`, with the object's path in the `category` label.
-- An unhealthy check also gets a `jsonmetric_services_error` series that carries its text, trimmed to one line and `ERROR_TEXT_MAX_LEN` characters. It exists only while the check fails, and a `false` boolean has no text.
+- An unhealthy check also gets a `jsonmetric_services_error` series that carries its text, trimmed to one line without control characters or colour codes, and cut to `ERROR_TEXT_MAX_LEN` characters. It exists only while the check fails, and a `false` boolean has no text.
 - Only top-level strings that match `HEALTHY_REGEX` get a `text` label on their own metric, so free text such as a timestamp does not create a new time series on every scrape.
 - Characters outside `a-zA-Z0-9` in a name become `_`. If two names end up the same, the first one found is kept.
 
 ### Health-check formats
 
-Besides plain `"name": "OK"` pairs, objects with a status field (`STATUS_KEYS`) are checks, and so are arrays of them. The check takes its name from its key; in an array of several, from `key[i]`. Numbers inside a check object are still reported as ordinary gauges, such as `jsonmetric_components_diskSpace_details_free`; its strings and booleans are not, so a message field does not become a second check.
+Besides plain `"name": "OK"` pairs, objects with a status field (`STATUS_KEYS`) are checks, and so are arrays of them. The check takes its name from its key; in an array of several, from `key[i]`. A check object that holds further check objects, such as Spring's composite components, reports those as checks too, with the path in `category`. Numbers inside a check object are still reported as ordinary gauges, such as `jsonmetric_components_diskSpace_details_free`; its strings and booleans are not, so a message field does not become a second check.
 
 Spring Boot Actuator:
 
@@ -177,7 +177,8 @@ Use `{{ $labels.text }}` in the alert message.
 - Unhealthy checks get a new `jsonmetric_services_error` series with the error text. Set `ERROR_TEXT=false` to turn it off.
 - Objects with a status field, and arrays of them, are now health checks. An object such as `"db": {"status": "OK"}` used to give `jsonmetric_services{category="checks_db",service="status"}` and now gives `jsonmetric_services{category="checks",service="db"}`. Set `STATUS_KEYS=` (empty) to keep the old labels.
 - Every string inside an object that does not match `HEALTHY_REGEX` counts as a failed check, as before, and now also gets an error series. If such a string changes over time, for example an uptime or a timestamp, each new value is a new series. Drop it with `metric_relabel_configs`, or set `ERROR_TEXT=false`.
-- Checks in a JSON body of a non-200 answer are reported; `probe_success` stays `0`.
+- Checks in the JSON body of a 503 answer are reported; `probe_success` stays `0`. Bodies of other error codes are ignored.
+- IETF `warn` and .NET `Degraded` count as healthy.
 
 ## Upgrading from earlier versions
 

@@ -445,7 +445,7 @@ func TestCollect_DotNetHealthChecks(t *testing.T) {
 func TestCollect_IETFHealth(t *testing.T) {
 	families := scrape(t, http.StatusOK, `{"status":"fail","checks":{
 		"db:responseTime":[{"status":"fail","output":"slow"}],
-		"cpu:utilization":[{"status":"pass"},{"status":"warn","output":"85%"}]}}`)
+		"cpu:utilization":[{"status":"pass"},{"status":"fail","output":"85%"}]}}`)
 
 	expectChecks(t, families,
 		map[string]float64{"checks/db:responseTime": 0, "checks/cpu:utilization[0]": 1, "checks/cpu:utilization[1]": 0},
@@ -510,6 +510,58 @@ func TestCollect_ErrorFollowsOnlyEmittedCheck(t *testing.T) {
 		_, hasError := errorTexts(t, families)["db[0]"]
 		if healthy && hasError {
 			t.Fatalf("db[0] is healthy but has an error series")
+		}
+	}
+}
+
+func TestCleanErrorTextStripsControlCharacters(t *testing.T) {
+	if got := cleanErrorText("bad\u0000 \u001b[31mred\u001b[0m\u0007", 200); got != "bad red" {
+		t.Errorf("Expected control characters and ANSI codes removed, got %q", got)
+	}
+}
+
+func TestDefaultHealthyRegexAcceptsDegraded(t *testing.T) {
+	healthy := regexp.MustCompile(DefaultHealthyRegex)
+	for _, value := range []string{"warn", "Degraded"} {
+		if !healthy.MatchString(value) {
+			t.Errorf("Expected %q to be healthy", value)
+		}
+	}
+}
+
+func TestCollect_SpringCompositeComponents(t *testing.T) {
+	families := scrape(t, http.StatusOK, `{"status":"DOWN","components":{"db":{"status":"DOWN","components":{
+		"primary":{"status":"DOWN","details":{"error":"Connection refused"}},
+		"replica":{"status":"UP","details":{"lag":2}}}}}}`)
+
+	expectChecks(t, families,
+		map[string]float64{"components/db": 0, "components_db_components/primary": 0, "components_db_components/replica": 1},
+		map[string]string{"db": "DOWN", "primary": "Connection refused"})
+	if got := gaugeValue(t, families, "jsonmetric_components_db_components_replica_details_lag"); got != 2 {
+		t.Errorf("Expected replica lag to be 2, got %v", got)
+	}
+}
+
+func TestCollect_TopLevelCheckObject(t *testing.T) {
+	families := scrape(t, http.StatusOK, `{"db":{"status":"DOWN","error":"x"}}`)
+
+	expectChecks(t, families, map[string]float64{"/db": 0}, map[string]string{"db": "x"})
+}
+
+func TestCollect_MessageKeyThroughArray(t *testing.T) {
+	opts := testOptions()
+	opts.MessageKeys = []string{"errors.0.message"}
+	families := scrapeWith(t, opts, http.StatusOK, `{"checks":{"db":{"status":"DOWN","errors":[{"message":"first"},{"message":"second"}]}}}`)
+
+	expectChecks(t, families, map[string]float64{"checks/db": 0}, map[string]string{"db": "first"})
+}
+
+func TestCollect_Non503JSONBodyIsNotParsed(t *testing.T) {
+	families := scrape(t, http.StatusUnauthorized, `{"error":{"message":"Unauthorized"}}`)
+
+	for name := range families {
+		if strings.HasPrefix(name, "jsonmetric_") {
+			t.Errorf("Expected no JSON metrics for 401, got %s", name)
 		}
 	}
 }

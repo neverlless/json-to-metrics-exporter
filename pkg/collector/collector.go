@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/prometheus/client_golang/prometheus"
 )
@@ -22,8 +23,9 @@ const (
 	maxBodyBytes = 10 << 20
 
 	// DefaultHealthyRegex matches the healthy values of common health-check
-	// formats: plain OK, Spring (UP), .NET (Healthy) and IETF (pass).
-	DefaultHealthyRegex = "^(?i:ok|up|pass|healthy|success|true)$"
+	// formats: plain OK, Spring (UP), .NET (Healthy, Degraded) and IETF (pass,
+	// warn). Degraded and warn mean working with concerns, not failed.
+	DefaultHealthyRegex = "^(?i:ok|up|pass|warn|healthy|degraded|success|true)$"
 )
 
 // Options controls how a JSON response is turned into metrics.
@@ -40,7 +42,10 @@ type Options struct {
 	ErrorTextMaxLen int
 }
 
-var invalidNameChars = regexp.MustCompile(`[^a-zA-Z0-9]+`)
+var (
+	invalidNameChars = regexp.MustCompile(`[^a-zA-Z0-9]+`)
+	ansiEscapes      = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
+)
 
 // JsonCollector collects metrics from JSON endpoints.
 // It implements prometheus.Collector interface.
@@ -109,9 +114,12 @@ func (jc *JsonCollector) Collect(ch chan<- prometheus.Metric) {
 	jc.emit(ch, "probe_http_status_code", "HTTP status code returned by the target", urlLabel, float64(response.StatusCode))
 	if response.StatusCode != http.StatusOK {
 		jc.fail(ch, fmt.Errorf("unexpected status code %d", response.StatusCode))
-		// Health endpoints often answer 503 with the failed checks in the body.
-		if jsonData, err := readJSON(response.Body); err == nil {
-			jc.parse(jsonData, ch, "")
+		// Health endpoints answer 503 with the failed checks in the body; other
+		// codes usually carry an API error, which is not a check.
+		if response.StatusCode == http.StatusServiceUnavailable {
+			if jsonData, err := readJSON(response.Body); err == nil {
+				jc.parse(jsonData, ch, "")
+			}
 		}
 		return
 	}
@@ -179,7 +187,9 @@ func (jc *JsonCollector) parse(data any, ch chan<- prometheus.Metric, prefix str
 		for key, val := range v {
 			name := joinName(prefix, key)
 			if svcMap, isMap := val.(map[string]any); isMap {
-				jc.extractServiceMetrics(name, svcMap, ch)
+				if !jc.parseCheckObject(prefix, key, svcMap, ch) {
+					jc.extractServiceMetrics(name, svcMap, ch)
+				}
 				continue
 			}
 			jc.parse(val, ch, name)
@@ -235,26 +245,51 @@ func (jc *JsonCollector) parseCheckArray(prefix, key string, items []any, ch cha
 }
 
 // parseCheckObject reports obj as a check when it has a status field, and
-// returns false otherwise.
+// returns false otherwise. Nested objects of checks, such as Spring's
+// composite components, are reported as checks of their own.
 func (jc *JsonCollector) parseCheckObject(prefix, service string, obj map[string]any, ch chan<- prometheus.Metric) bool {
-	for _, key := range jc.opts.StatusKeys {
-		var text string
-		switch status := obj[key].(type) {
-		case string:
-			text = status
-		case bool:
-		default:
-			continue
+	status, found := jc.checkStatus(obj)
+	if !found {
+		return false
+	}
+	text, _ := status.(string)
+	for _, path := range jc.opts.MessageKeys {
+		if message, found := lookupString(obj, path); found && message != "" {
+			text = message
+			break
 		}
-		for _, path := range jc.opts.MessageKeys {
-			if message, found := lookupString(obj, path); found && message != "" {
-				text = message
-				break
+	}
+	name := joinName(prefix, service)
+	jc.parseServiceMetric(prefix, service, status, text, ch)
+	jc.parseNumbers(name, obj, ch)
+	for key, val := range obj {
+		if nested, isMap := val.(map[string]any); isMap && jc.holdsChecks(nested) {
+			jc.extractServiceMetrics(joinName(name, key), nested, ch)
+		}
+	}
+	return true
+}
+
+// checkStatus returns the value of the first of StatusKeys in obj that holds
+// a string or a boolean.
+func (jc *JsonCollector) checkStatus(obj map[string]any) (any, bool) {
+	for _, key := range jc.opts.StatusKeys {
+		switch status := obj[key].(type) {
+		case string, bool:
+			return status, true
+		}
+	}
+	return nil, false
+}
+
+// holdsChecks reports whether any value of obj is a check object.
+func (jc *JsonCollector) holdsChecks(obj map[string]any) bool {
+	for _, val := range obj {
+		if nested, isMap := val.(map[string]any); isMap {
+			if _, found := jc.checkStatus(nested); found {
+				return true
 			}
 		}
-		jc.parseServiceMetric(prefix, service, obj[key], text, ch)
-		jc.parseNumbers(joinName(prefix, service), obj, ch)
-		return true
 	}
 	return false
 }
@@ -277,16 +312,24 @@ func (jc *JsonCollector) parseNumbers(prefix string, data any, ch chan<- prometh
 	}
 }
 
-// lookupString follows a dotted path such as details.error and returns the
-// value only if it is a string.
+// lookupString follows a dotted path such as details.error, where a number
+// indexes an array (errors.0.message), and returns the value only if it is a
+// string.
 func lookupString(obj map[string]any, path string) (string, bool) {
 	var current any = obj
 	for _, part := range strings.Split(path, ".") {
-		m, isMap := current.(map[string]any)
-		if !isMap {
+		switch v := current.(type) {
+		case map[string]any:
+			current = v[part]
+		case []any:
+			i, err := strconv.Atoi(part)
+			if err != nil || i < 0 || i >= len(v) {
+				return "", false
+			}
+			current = v[i]
+		default:
 			return "", false
 		}
-		current = m[part]
 	}
 	value, isString := current.(string)
 	return value, isString
@@ -317,9 +360,19 @@ func (jc *JsonCollector) parseServiceMetric(prefix, service string, status any, 
 }
 
 // cleanErrorText makes text safe and bounded for a label: valid UTF-8, one
-// line, at most maxLen runes.
+// line, no control characters or ANSI colour codes, at most maxLen runes.
 func cleanErrorText(text string, maxLen int) string {
-	text = strings.Join(strings.Fields(strings.ToValidUTF8(text, "\uFFFD")), " ")
+	text = ansiEscapes.ReplaceAllString(strings.ToValidUTF8(text, "\uFFFD"), "")
+	text = strings.Map(func(r rune) rune {
+		if unicode.IsSpace(r) {
+			return ' '
+		}
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, text)
+	text = strings.Join(strings.Fields(text), " ")
 	if runes := []rune(text); len(runes) > maxLen {
 		text = string(runes[:maxLen])
 	}

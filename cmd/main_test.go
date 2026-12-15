@@ -112,15 +112,16 @@ func TestLoadOptionsDefaults(t *testing.T) {
 
 func TestScrapeTimeout(t *testing.T) {
 	tests := map[string]time.Duration{
-		"":     10 * time.Second,
-		"abc":  10 * time.Second,
-		"-1":   10 * time.Second,
-		"5":    4500 * time.Millisecond,
-		"0.3":  300 * time.Millisecond,
-		"30":   10 * time.Second,
-		"NaN":  10 * time.Second,
-		"10.2": 9700 * time.Millisecond,
-		"Inf":  10 * time.Second,
+		"":       10 * time.Second,
+		"abc":    10 * time.Second,
+		"-1":     10 * time.Second,
+		"5":      4500 * time.Millisecond,
+		"0.3":    300 * time.Millisecond,
+		"30":     10 * time.Second,
+		"NaN":    10 * time.Second,
+		"10.2":   9700 * time.Millisecond,
+		"1e-300": 10 * time.Second,
+		"Inf":    10 * time.Second,
 	}
 	for header, expected := range tests {
 		if got := scrapeTimeout(header); got != expected {

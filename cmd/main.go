@@ -128,6 +128,9 @@ func scrapeTimeout(header string) time.Duration {
 	if timeout <= 0 {
 		timeout = time.Duration(seconds * float64(time.Second))
 	}
+	if timeout <= 0 {
+		return maxScrapeTimeout
+	}
 	return min(timeout, maxScrapeTimeout)
 }
 
